@@ -1,11 +1,11 @@
 
-name: Xperia Battery Companion - Final Package
+name: Xperia Battery Companion - Repair and Package
 
 on:
   workflow_dispatch:
     inputs:
       video_release_tag:
-        description: "Tag del Release que contiene el vídeo"
+        description: "Tag del Release que contiene el vídeo original"
         required: true
         type: string
         default: "xperia-intro-assets"
@@ -15,7 +15,7 @@ on:
         type: string
         default: "InShot_20261127_233715101.mp4"
       expected_video_sha256:
-        description: "SHA-256 esperado del vídeo"
+        description: "SHA-256 esperado del vídeo original"
         required: false
         type: string
         default: "1a3aff30ff69b35fe2ce4d9fd8cc2fbf7de1bb52ead5c8eca8130e5fbc1a0ccc"
@@ -28,10 +28,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-package:
-    name: Repair, build and package
+  repair-and-package:
+    name: Repair sources and create ZIPs (no Android build)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -42,145 +42,89 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work/app work/magisk work/lsposed work/video
-          mkdir -p dist/reports dist/apk dist/sources
+          mkdir -p dist/patched dist/reports
 
-          if [ ! -d release-inputs ]; then
-            echo "::error::Falta la carpeta release-inputs."
-            exit 1
-          fi
-
-      - name: Verify and extract source archives
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APP_ZIP="release-inputs/Xperia_Battery_Companion_App_Source_v4.13.0_UI_Performance.zip"
-          MAGISK_ZIP="release-inputs/Xperia_Battery_Companion_Magisk_v4.12.0_SEND_BMS_Bridge.zip"
-          LSPOSED_ZIP="release-inputs/Xperia_BMS_SystemHook_LSPosed_Source_v0.2.0.zip"
-
-          for file in "$APP_ZIP" "$MAGISK_ZIP" "$LSPOSED_ZIP"; do
-            if [ ! -f "$file" ]; then
-              echo "::error::No se encuentra $file"
+          for file in \
+            release-inputs/Xperia_Battery_Companion_App_Source_v4.13.0_UI_Performance.zip \
+            release-inputs/Xperia_Battery_Companion_Magisk_v4.12.0_SEND_BMS_Bridge.zip \
+            release-inputs/Xperia_BMS_SystemHook_LSPosed_Source_v0.2.0.zip; do
+            if [ ! -s "$file" ]; then
+              echo "::error::Falta el archivo requerido: $file"
               exit 1
             fi
             unzip -t "$file"
           done
 
-          unzip -q "$APP_ZIP" -d work/app
-          unzip -q "$MAGISK_ZIP" -d work/magisk
-          unzip -q "$LSPOSED_ZIP" -d work/lsposed
+      - name: Extract original source archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q release-inputs/Xperia_Battery_Companion_App_Source_v4.13.0_UI_Performance.zip -d work/app
+          unzip -q release-inputs/Xperia_Battery_Companion_Magisk_v4.12.0_SEND_BMS_Bridge.zip -d work/magisk
+          unzip -q release-inputs/Xperia_BMS_SystemHook_LSPosed_Source_v0.2.0.zip -d work/lsposed
 
-          cp "$APP_ZIP" "$MAGISK_ZIP" "$LSPOSED_ZIP" dist/sources/
-          sha256sum "$APP_ZIP" "$MAGISK_ZIP" "$LSPOSED_ZIP" \
-            > dist/reports/source-sha256.txt
+          sha256sum \
+            release-inputs/Xperia_Battery_Companion_App_Source_v4.13.0_UI_Performance.zip \
+            release-inputs/Xperia_Battery_Companion_Magisk_v4.12.0_SEND_BMS_Bridge.zip \
+            release-inputs/Xperia_BMS_SystemHook_LSPosed_Source_v0.2.0.zip \
+            > dist/reports/original-source-sha256.txt
 
-      - name: Download original video from GitHub Release
+      - name: Download and verify original intro video
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.video_release_tag }}
           VIDEO_ASSET: ${{ inputs.video_asset_name }}
+          EXPECTED_SHA: ${{ inputs.expected_video_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-
           gh release download "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "$VIDEO_ASSET" \
             --dir work/video
 
           VIDEO_PATH="work/video/$VIDEO_ASSET"
-
           if [ ! -s "$VIDEO_PATH" ]; then
-            echo "::error::El vídeo no se descargó correctamente."
+            echo "::error::No se descargó el vídeo original."
             exit 1
           fi
 
           ACTUAL_SHA="$(sha256sum "$VIDEO_PATH" | awk '{print $1}')"
-          EXPECTED_SHA="${{ inputs.expected_video_sha256 }}"
-
-          echo "Video SHA-256: $ACTUAL_SHA" \
-            | tee dist/reports/video-sha256.txt
+          echo "Vídeo SHA-256: $ACTUAL_SHA" | tee dist/reports/video-sha256.txt
 
           if [ -n "$EXPECTED_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "::error::El SHA-256 no coincide con el esperado."
+            echo "::error::El SHA-256 del vídeo no coincide."
             exit 1
           fi
 
-          echo "VIDEO_PATH=$VIDEO_PATH" >> "$GITHUB_ENV"
-
-      - name: Locate Android app and install original intro
+      - name: Locate app source and install original intro
         id: app
         shell: bash
         run: |
           set -euo pipefail
 
-          INTRO="$(find work/app -type f \
-            -path '*/src/main/java/*/IntroActivity.java' -print -quit)"
-
+          INTRO="$(find work/app -type f -path '*/src/main/java/*/IntroActivity.java' -print -quit)"
           if [ -z "$INTRO" ]; then
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "No se encontró IntroActivity.java." \
-              > dist/reports/app-project.txt
-            exit 0
+            echo "::error::No se encontró IntroActivity.java."
+            exit 1
           fi
 
           MODULE_DIR="${INTRO%%/src/main/java/*}"
-          PROJECT_ROOT="$MODULE_DIR"
-
-          while [ "$PROJECT_ROOT" != "." ] && \
-                [ ! -f "$PROJECT_ROOT/settings.gradle" ] && \
-                [ ! -f "$PROJECT_ROOT/settings.gradle.kts" ]; do
-            PARENT="$(dirname "$PROJECT_ROOT")"
-            if [ "$PARENT" = "$PROJECT_ROOT" ]; then
-              break
-            fi
-            PROJECT_ROOT="$PARENT"
-          done
-
-          if [ ! -f "$PROJECT_ROOT/settings.gradle" ] && \
-             [ ! -f "$PROJECT_ROOT/settings.gradle.kts" ]; then
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "No se encontró settings.gradle." \
-              > dist/reports/app-project.txt
-            exit 0
-          fi
-
           RAW_DIR="$MODULE_DIR/src/main/res/raw"
           mkdir -p "$RAW_DIR"
-          cp "$VIDEO_PATH" "$RAW_DIR/battery_intro.mp4"
+          cp "work/video/${{ inputs.video_asset_name }}" "$RAW_DIR/battery_intro.mp4"
 
-          cmp -s "$VIDEO_PATH" "$RAW_DIR/battery_intro.mp4"
+          cmp -s "work/video/${{ inputs.video_asset_name }}" "$RAW_DIR/battery_intro.mp4"
 
-          echo "found=true" >> "$GITHUB_OUTPUT"
-          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
           echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
 
           {
-            echo "Proyecto: $PROJECT_ROOT"
-            echo "Módulo: $MODULE_DIR"
-            echo "Intro: battery_intro.mp4"
-            echo "Verificación byte a byte: correcta"
+            echo "Módulo Android: $MODULE_DIR"
+            echo "Intro: src/main/res/raw/battery_intro.mp4"
+            echo "Integridad del vídeo: comparación byte a byte correcta"
           } > dist/reports/app-project.txt
 
-      - name: Set up Java 17
-        if: steps.app.outputs.found == 'true'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK
-        if: steps.app.outputs.found == 'true'
-        uses: android-actions/setup-android@v3
-
-      - name: Set up Gradle
-        if: steps.app.outputs.found == 'true'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.2.1"
-
-      - name: Automatic safe repairs
-        if: steps.app.outputs.found == 'true'
+      - name: Apply safe source repairs (no compilation)
         env:
           MODULE_DIR: ${{ steps.app.outputs.module_dir }}
         shell: bash
@@ -195,170 +139,146 @@ jobs:
           module = Path(os.environ["MODULE_DIR"])
           report = []
 
-          # Repair missing namespace in Groovy or Kotlin Gradle files.
-          gradle = module / "build.gradle"
-          gradle_kts = module / "build.gradle.kts"
+          groovy = module / "build.gradle"
+          kotlin = module / "build.gradle.kts"
 
-          if gradle.exists():
-              content = gradle.read_text()
-              if not re.search(r'^\s*namespace\s+', content, re.M):
-                  match = re.search(r'\bandroid\s*\{', content)
+          if groovy.exists():
+              source = groovy.read_text()
+              if not re.search(r'^\s*namespace\s+', source, re.M):
+                  match = re.search(r'\bandroid\s*\{', source)
                   if match:
                       pos = match.end()
-                      content = (
-                          content[:pos] +
-                          '\n    namespace "com.supercreepersxperiateam.battery"\n' +
-                          content[pos:]
-                      )
-                      gradle.write_text(content)
-                      report.append("Added missing Groovy namespace.")
+                      source = source[:pos] + '\n    namespace "com.supercreepersxperiateam.battery"\n' + source[pos:]
+                      groovy.write_text(source)
+                      report.append("Aplicado: namespace en build.gradle.")
                   else:
-                      report.append("Could not safely locate Groovy android block.")
+                      report.append("Aviso: no se encontró android { en build.gradle.")
+              else:
+                  report.append("Sin cambios: namespace ya presente.")
 
-          elif gradle_kts.exists():
-              content = gradle_kts.read_text()
-              if not re.search(r'^\s*namespace\s*=', content, re.M):
-                  match = re.search(r'\bandroid\s*\{', content)
+          elif kotlin.exists():
+              source = kotlin.read_text()
+              if not re.search(r'^\s*namespace\s*=', source, re.M):
+                  match = re.search(r'\bandroid\s*\{', source)
                   if match:
                       pos = match.end()
-                      content = (
-                          content[:pos] +
-                          '\n    namespace = "com.supercreepersxperiateam.battery"\n' +
-                          content[pos:]
-                      )
-                      gradle_kts.write_text(content)
-                      report.append("Added missing Kotlin namespace.")
+                      source = source[:pos] + '\n    namespace = "com.supercreepersxperiateam.battery"\n' + source[pos:]
+                      kotlin.write_text(source)
+                      report.append("Aplicado: namespace en build.gradle.kts.")
                   else:
-                      report.append("Could not safely locate Kotlin android block.")
+                      report.append("Aviso: no se encontró android { en build.gradle.kts.")
+              else:
+                  report.append("Sin cambios: namespace ya presente.")
+
           else:
-              report.append("No module Gradle build file found.")
+              report.append("Aviso: no se encontró archivo Gradle del módulo.")
 
-          # Qualify Process declarations used with Runtime.exec().
-          process_fixes = 0
-          for file in module.rglob("*.java"):
-              source = file.read_text(errors="replace")
+          fixed = 0
+
+          for path in module.rglob("*.java"):
+              original = path.read_text(errors="replace")
+
               updated = re.sub(
                   r'(?m)^(\s*(?:final\s+)?)(?:java\.lang\.)?Process(\s+\w+\s*=\s*Runtime\.getRuntime\(\)\.exec\s*\()',
                   r'\1java.lang.Process\2',
-                  source
+                  original
               )
-              if updated != source:
-                  file.write_text(updated)
-                  process_fixes += 1
+
+              if updated != original:
+                  path.write_text(updated)
+                  fixed += 1
 
           report.append(
-              f"Qualified {process_fixes} Runtime.exec Process declaration(s)."
+              f"Declaraciones Runtime.exec() calificadas: {fixed}."
           )
 
-          output = Path(os.environ["GITHUB_WORKSPACE"]) / "dist/reports/auto-repair.txt"
-          output.write_text("\n".join(report) + "\n")
+          report.append(
+              "No se inventaron correcciones para errores sin diagnóstico completo."
+          )
+
+          report.append(
+              "La aplicación debe compilarse en AndroidForge."
+          )
+
+          Path("dist/reports/source-repair-report.txt").write_text(
+              "\n".join(report) + "\n"
+          )
+
           print("\n".join(report))
           PY
 
-      - name: Build Android app
-        if: steps.app.outputs.found == 'true'
-        id: appbuild
-        env:
-          PROJECT_ROOT: ${{ steps.app.outputs.project_root }}
-        shell: bash
-        run: |
-          set +e
-          cd "$PROJECT_ROOT"
-
-          gradle --no-daemon --stacktrace assembleDebug \
-            > "$GITHUB_WORKSPACE/dist/reports/app-build.log" 2>&1
-
-          RESULT=$?
-
-          if [ "$RESULT" -eq 0 ]; then
-            echo "result=success" >> "$GITHUB_OUTPUT"
-            find . -type f -path '*/build/outputs/apk/*/*.apk' \
-              -exec cp --parents {} "$GITHUB_WORKSPACE/dist/apk/" \;
-            echo "APP BUILD: SUCCESS" \
-              > "$GITHUB_WORKSPACE/dist/reports/app-build-status.txt"
-          else
-            echo "result=failed" >> "$GITHUB_OUTPUT"
-            echo "APP BUILD: FAILED. See app-build.log." \
-              > "$GITHUB_WORKSPACE/dist/reports/app-build-status.txt"
-          fi
-
-          exit 0
-
-      - name: Attempt LSPosed source build
-        shell: bash
-        run: |
-          set +e
-
-          LS_ROOT="$(find work/lsposed -type f \
-            \( -name settings.gradle -o -name settings.gradle.kts \) \
-            -print -quit | xargs -r dirname)"
-
-          if [ -z "$LS_ROOT" ]; then
-            echo "No standalone Gradle LSPosed project found." \
-              > dist/reports/lsposed-build-status.txt
-            exit 0
-          fi
-
-          gradle --no-daemon --stacktrace \
-            -p "$LS_ROOT" assembleDebug \
-            > dist/reports/lsposed-build.log 2>&1
-
-          RESULT=$?
-
-          if [ "$RESULT" -eq 0 ]; then
-            find "$LS_ROOT" -type f -path '*/build/outputs/apk/*/*.apk' \
-              -exec cp --parents {} dist/apk/ \;
-            echo "LSPOSED BUILD: SUCCESS" \
-              > dist/reports/lsposed-build-status.txt
-          else
-            echo "LSPOSED BUILD: FAILED. See lsposed-build.log." \
-              > dist/reports/lsposed-build-status.txt
-          fi
-
-          exit 0
-
-      - name: Preserve Magisk and LSPosed sources
+      - name: Package the three patched source ZIPs
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p dist/Magisk dist/LSPosed
-          cp -a work/magisk/. dist/Magisk/
-          cp -a work/lsposed/. dist/LSPosed/
+          (
+            cd work/app
+            zip -qr "$GITHUB_WORKSPACE/dist/patched/Xperia_Battery_Companion_App_Source_v4.13.0_PATCHED_AndroidForge.zip" .
+          )
 
-          cp "$VIDEO_PATH" dist/
-          sha256sum "dist/$(basename "$VIDEO_PATH")" \
-            > dist/reports/final-video-sha256.txt
+          (
+            cd work/magisk
+            zip -qr "$GITHUB_WORKSPACE/dist/patched/Xperia_Battery_Companion_Magisk_v4.12.0_PATCHED.zip" .
+          )
 
-      - name: Generate build report and final ZIP
+          (
+            cd work/lsposed
+            zip -qr "$GITHUB_WORKSPACE/dist/patched/Xperia_BMS_SystemHook_LSPosed_Source_v0.2.0_PATCHED.zip" .
+          )
+
+          for archive in dist/patched/*.zip; do
+            unzip -t "$archive"
+          done
+
+          sha256sum dist/patched/*.zip \
+            > dist/reports/patched-zip-sha256.txt
+
+      - name: Create handoff instructions and final bundle
         shell: bash
         run: |
           set -euo pipefail
+
+          cat > dist/ANDROIDFORGE_NEXT_STEP.txt <<'EOF'
+          XPERIA BATTERY COMPANION - FUENTES PARCHEADAS
+
+          1. Sube Xperia_Battery_Companion_App_Source_v4.13.0_PATCHED_AndroidForge.zip a AndroidForge.
+          2. Ejecuta allí la compilación de la aplicación.
+          3. Si AndroidForge informa otro error Java o Gradle, conserva el log completo.
+          4. Los ZIP de Magisk y LSPosed se entregan por separado.
+          5. Este workflow aplica reparaciones seguras y verifica los ZIP.
+          6. El vídeo original se conserva sin recomprimir.
+          7. No se ha instalado ni flasheado nada en el teléfono.
+          EOF
 
           {
-            echo "Xperia Battery Companion - Final Package"
+            echo "Xperia Battery Companion - Repair and Package"
             echo "UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
             echo "Repository: $GITHUB_REPOSITORY"
             echo "Commit: $GITHUB_SHA"
-            echo "App build: ${{ steps.appbuild.outputs.result || 'NOT_ATTEMPTED' }}"
-            echo
-            echo "Review reports before using any generated APK."
+            echo "Android SDK setup: OMITTED"
+            echo "Gradle setup/build: OMITTED"
+            echo "App compilation: DELEGATED TO ANDROIDFORGE"
             echo "No device validation is implied."
           } > dist/BUILD_REPORT.txt
 
           cd dist
-          zip -qr ../Xperia_Battery_Companion_Final_Package.zip .
+          zip -qr ../Xperia_Battery_Companion_Patched_Sources.zip .
           cd ..
 
-          sha256sum Xperia_Battery_Companion_Final_Package.zip \
-            > dist/reports/final-package-sha256.txt
+          sha256sum Xperia_Battery_Companion_Patched_Sources.zip \
+            > dist/reports/final-bundle-sha256.txt
 
-      - name: Upload final package
+      - name: Upload patched ZIPs and reports
         uses: actions/upload-artifact@v4
         with:
-          name: Xperia-Battery-Companion-Final
+          name: Xperia-Battery-Companion-Patched-Sources
           path: |
-            Xperia_Battery_Companion_Final_Package.zip
-            dist/
+            Xperia_Battery_Companion_Patched_Sources.zip
+            dist/patched/*.zip
+            dist/reports/
+            dist/ANDROIDFORGE_NEXT_STEP.txt
+            dist/BUILD_REPORT.txt
           if-no-files-found: error
           retention-days: 14
+          
